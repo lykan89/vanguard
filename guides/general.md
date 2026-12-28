@@ -3,8 +3,8 @@
 Report, in this order of importance:
 
 1. Bugs: wrong results, unhandled errors, wrong conditions, resources left open, races.
-2. Security: input that reaches SQL, a shell, a file path or a web request unchecked; a check that can be skipped;
-   personal data or keys in a log.
+2. Security: input that reaches SQL, a shell, a file path or a web request unchecked; a check that can be skipped or
+   was removed; personal data or keys in a log.
 3. Clean code: a name that misleads, a function that does several jobs, the same logic written twice, dead code, a
    comment that says something else than the code, needless complexity.
 

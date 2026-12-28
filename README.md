@@ -17,11 +17,14 @@ reach its keys.
 | --- | --- | --- |
 | relay | starts a review for an open pull request that is no draft and not from a fork | the App's webhook secret, and a token that may start runs here |
 | prepare (`start.py`, `prepare.py`) | asks GitHub whether the pull request may be reviewed, and collects the changed code; lines that look like a secret are taken out | no key |
-| ai (`ai.py`) | asks the model to review the new code; findings that don't quote a real new line are dropped | the model's API key |
+| ai (`ai.py`) | asks the model to review the lines that were added or removed; findings that don't quote a real one are dropped | the model's API key |
 | post (`post.py`) | checks every finding against the change, then writes the comments | the App's key |
 
 You get one summary comment, updated on every push, and one comment per finding on its line. The same finding is not
 repeated, also after you resolve it. A review that could not run says so in the summary.
+
+The summary also names the changed files that were **not read**: kinds of files that Vanguard doesn't review (`prepare.py`
+lists the ones it does; documents are not among them), deleted and binary files, and files that were only renamed.
 
 To start one by hand: **Actions**, **review**, **Run workflow**, then the repository as `owner/name` and the pull
 request's number.
@@ -60,7 +63,7 @@ write** and nothing else.
 | --- | --- |
 | `APP_CLIENT_ID` | the client ID on the App's page |
 | `APP_SLUG` | the App's short name: the last part of the address of its public page, `github.com/apps/...` |
-| `REVIEW_MODEL_BASE_URL` | any OpenAI-compatible API, for example `https://api.deepseek.com` |
+| `REVIEW_MODEL_BASE_URL` | any OpenAI-compatible API, for example `https://api.deepseek.com`. Only `https://` is accepted, and a redirect is an error |
 | `REVIEW_MODEL` | for example `deepseek-flash` |
 | `REVIEW_MODEL_EXTRA_BODY` | optional JSON with provider-specific fields, for example `{"reasoning_effort": "low"}` for faster and less thorough reviews |
 
@@ -101,7 +104,11 @@ What it does not protect from:
   requests, but not change code.
 - The relay's token can start and cancel runs here and delete their logs. It can't change code or read a key.
 - Runs and their files are public, as this repository is. That is why private repositories are refused.
-- Whoever can push to `main` here controls all of it.
+- Whoever can push to `main` here controls all of it. Protect `main` with a ruleset before anybody else gets access.
+
+## Issues found and fixed
+
+[docs/issue-log.md](docs/issue-log.md)
 
 ## Tests
 

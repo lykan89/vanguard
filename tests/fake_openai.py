@@ -9,6 +9,7 @@ the model was offered (tools, system prompt, temperature). A reply is one of:
 - ("reject_tool", "name")                   HTTP 400, as a provider that validates tool calls sends it
                                             (Groq's wording)
 - ("error", status, "message")              any other provider error
+- ("redirect", status, "http://...")        a redirect to that address
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ class FakeOpenAI:
     def __init__(self):
         self.replies: list[tuple] = []
         self.requests: list[dict] = []
+        self.others: list[str] = []   # paths asked with GET, as a client does after most redirects
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}/v1"
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
@@ -38,6 +40,8 @@ class FakeOpenAI:
                            "request.tools",
                 "type": "invalid_request_error", "code": "tool_use_failed",
                 "failed_generation": json.dumps({"name": reply[1], "arguments": {}})}}
+        if kind == "redirect":
+            return reply[1], {"location": reply[2]}
         if kind == "error":
             return reply[1], {"error": {"message": reply[2], "type": "invalid_request_error", "code": None}}
         if kind == "tool":
@@ -65,9 +69,15 @@ class FakeOpenAI:
                 data = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                if "location" in payload:
+                    self.send_header("Location", payload["location"])
                 self.send_header("Content-Length", str(len(data) + dropped))
                 self.end_headers()
                 self.wfile.write(data)
+
+            def do_GET(self):
+                fake.others.append(self.path)
+                self.send_error(404)
 
             def log_message(self, *args):
                 pass

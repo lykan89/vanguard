@@ -143,6 +143,7 @@ def test_added_lines_carry_their_number_in_the_new_file(repo):
     new = repo.commit(a__py="zero\none\ntwo\nTHREE\nfour\n++ b/evil.py\n", b__txt="new\n")
     files = diff.changed(old, new)
     assert files["a.py"].added == {1: "zero", 4: "THREE", 6: "++ b/evil.py"}
+    assert files["a.py"].removed == {3: "three"}   # by its number in the old file
     assert files["b.txt"].added == {1: "new"} and set(files) == {"a.py", "b.txt"}
 
 
@@ -152,6 +153,20 @@ def test_an_odd_file_name_does_not_hide_a_file(repo, name):
     old = repo.commit(a__py="x = 1\n")
     (repo.folder / name).write_text("y = 2\n", encoding="utf-8")
     assert diff.changed(old, repo.commit())[name].added == {1: "y = 2"}
+
+
+def test_every_changed_file_is_named_also_one_without_lines(repo):
+    old = repo.commit(a__py="x = 1\n", gone__py="x = 1\n", old__py="y = 1\n" * 9)
+    (repo.folder / "tool.py").write_bytes(b"\0\1")
+    new = repo.commit(a__py="x = 2\n", gone__py=None, old__py=None, new__py="y = 1\n" * 9)
+    assert diff.names(old, new) == {"a.py": "M", "gone.py": "D", "new.py": "R", "tool.py": "A"}
+
+
+def test_git_is_read_up_to_a_limit_only(repo, monkeypatch):
+    old, new = repo.commit(a__json="{}\n"), repo.commit(a__json="1,\n" * 5000)
+    monkeypatch.setattr(diff, "MAX_BYTES", 1000)
+    with pytest.raises(diff.TooLarge):
+        diff.changed(old, new)
 
 
 def test_a_commit_that_is_gone_counts_as_not_reviewed(repo):
@@ -167,7 +182,7 @@ def test_no_secret_reaches_the_model(repo):
     new = repo.commit(a__py="x = 1\nkey = load()\nz = 4\n")
     given = prepare.changed_code(old, new, "")
     assert SECRET not in json.dumps(given) and "looks like a secret" in given["files"]["a.py"]
-    assert ai.new_lines(given["files"]["a.py"]) == {2: "key = load()", 3: "z = 4"}
+    assert ai.marked_lines(given["files"]["a.py"], "+") == {2: "key = load()", 3: "z = 4"}
 
 
 def test_when_secrets_cannot_be_taken_out_no_code_leaves(repo, github, monkeypatch):
@@ -188,7 +203,7 @@ def test_only_code_that_is_new_since_the_last_review_is_asked_about(repo, monkey
     seen = repo.commit(a__py="x = 1\ny = 2\n", b__py="x = 1\ny = 2\n", notes__md="text\n")
     head = repo.commit(a__py="x = 1\ny = 2\nz = 3\n")
     given = prepare.changed_code(base, head, seen)["files"]
-    assert set(given) == {"a.py"} and ai.new_lines(given["a.py"]) == {3: "z = 3"}
+    assert set(given) == {"a.py"} and ai.marked_lines(given["a.py"], "+") == {3: "z = 3"}
     assert "= y = 2" in given["a.py"]
     assert set(prepare.changed_code(base, head, "")["files"]) == {"a.py", "b.py"}      # first review: all of it
     assert set(prepare.changed_code(base, head, "0" * 40)["files"]) == {"a.py", "b.py"}  # after a force push too
@@ -202,15 +217,142 @@ def test_a_file_too_large_for_the_model_is_named(repo, monkeypatch):
     assert set(given["files"]) == {"a.py", "c.py"} and given["left_out"] == ["b.py"]   # the small one after it stays
 
 
+def test_removed_lines_are_asked_about_once(repo, monkeypatch):
+    monkeypatch.setattr(prepare, "secret_lines", lambda folder: [])
+    base = repo.commit(a__py="def show(user):\n    check(user)\n    log(user)\n    return 1\n")
+    seen = repo.commit(a__py="def show(user):\n    log(user)\n    return 1\n")
+    first = prepare.changed_code(base, seen, "")["files"]["a.py"]
+    assert ai.marked_lines(first, "-") == {2: "    check(user)"} and not ai.marked_lines(first, "+")
+
+    head = repo.commit(a__py="def show(user):\n    return 1\n")
+    second = prepare.changed_code(base, head, seen)["files"]["a.py"]
+    assert ai.marked_lines(second, "-") == {3: "    log(user)"}
+    assert ai.marked_lines(second, "~") == {2: "    check(user)"}
+    assert not prepare.changed_code(base, head, head)["files"]
+
+
+def test_removed_lines_are_asked_about_again_when_the_base_moved(repo, monkeypatch):
+    """main adds a check after the last review, and the branch loses it while it takes main in."""
+    monkeypatch.setattr(prepare, "secret_lines", lambda folder: [])
+    repo.commit(a__py="x = 1\n")
+    repo.git("checkout", "-q", "-b", "change")
+    seen = repo.commit(b__py="y = 1\n")
+    repo.git("checkout", "-q", "main")
+    base = repo.commit(a__py="x = 1\ncheck()\n")
+    repo.git("checkout", "-q", "change")
+    repo.git("merge", "-q", "--no-commit", "main")
+    head = repo.commit(a__py="x = 1\n")
+    assert diff.merge_base(base, head) == base
+    given = prepare.changed_code(base, head, seen)["files"]
+    assert set(given) == {"a.py"} and ai.marked_lines(given["a.py"], "-") == {2: "check()"}
+
+
+def test_files_that_are_not_read_are_named(repo, monkeypatch):
+    monkeypatch.setattr(prepare, "secret_lines", lambda folder: [])
+    base = repo.commit(a__py="x = 1\n", gone__py="x = 1\n", old__sh="echo 1\n" * 9)
+    (repo.folder / "tool.py").write_bytes(b"\0\1")
+    seen = repo.commit(gone__py=None, old__sh=None, new__sh="echo 1\n" * 9, main__c="int x;\n", notes__md="text\n",
+                       package__json="{}\n", requirements___dev__txt="pytest\n")
+    (repo.folder / "package-lock.json").write_text("{}\n", encoding="utf-8")
+    (repo.folder / "requirements-dev.txt").write_text("pytest\n", encoding="utf-8")
+    head = repo.commit(a__py="x = 2\n")
+    given = prepare.changed_code(base, head, "")
+    assert set(given["files"]) == {"a.py", "package.json", "requirements-dev.txt"}
+    names = {"gone.py (deleted)", "new.sh (no lines to show)", "tool.py (no lines to show)", "main.c", "notes.md",
+             "requirements/dev.txt", "package-lock.json"}
+    assert given["not_read"][-1] == "notes.md"   # the summary names the first ones only
+    assert set(given["not_read"]) == names and set(prepare.changed_code(base, head, seen)["not_read"]) == names
+
+
+@pytest.mark.parametrize("before", ["binary", "other name"])
+def test_a_file_that_was_not_read_before_is_new_in_full(repo, monkeypatch, before):
+    monkeypatch.setattr(prepare, "secret_lines", lambda folder: [])
+    base = repo.commit(b__py="x = 1\n")
+    code = "".join(f"y{n} = {n}\n" for n in range(9))
+    if before == "binary":
+        (repo.folder / "a.py").write_bytes(code.encode() + b"\0\n")   # git shows no line of it
+        seen = repo.commit()
+        head = repo.commit(a__py=code)
+    else:
+        seen = repo.commit(a__txt=code)
+        head = repo.commit(a__txt=None, a__py=code)
+    assert not prepare.changed_code(base, seen, "")["files"]
+    assert len(ai.marked_lines(prepare.changed_code(base, head, seen)["files"]["a.py"], "+")) == 9
+
+
+def run_prepare(monkeypatch, github, base: str, head: str) -> dict:
+    for name, value in settings(github).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("sys.argv", ["prepare", "--base", base, "--head", head, "--out", "code.json"])
+    prepare.main()
+    return json.loads(Path("code.json").read_text(encoding="utf-8"))
+
+
+def test_a_change_too_large_to_read_is_not_a_clean_review(repo, github, monkeypatch, model):
+    base, head = repo.commit(a__json="{}\n"), repo.commit(a__json="1,\n" * 5000)
+    monkeypatch.setattr(diff, "MAX_BYTES", 1000)
+    result = ai.review(run_prepare(monkeypatch, github, base, head), model.env)
+    assert result.status == "failed" and "too large" in result.detail and not model.requests
+
+
 # ------------------------------------------------------------------ job 2
 
 GIVEN = {"files": {"a.py": "...\n   10   def f(rows):\n      -     return 0\n   11 +     total = sum(rows)\n"
-                           "   12 +     return total / len(rows)\n   13 = x = 1"}, "left_out": []}
+                           "   12 +     return total / len(rows)\n   13 = x = 1"}, "left_out": [], "not_read": []}
 
 
 def finding(**changes) -> dict:
     return {"file": "a.py", "line": 12, "code": "return total / len(rows)", "severity": "high", "category": "bug",
             "problem": "Fails on an empty list.", "suggestion": "Return 0 for no rows."} | changes
+
+
+def test_a_finding_can_be_about_a_removed_line(model):
+    given = {"files": {"a.py": "   10 - check(user)\n   11 - x = 1\n   10 + x = 1\n   12 ~ old()"}, "left_out": [],
+             "not_read": ["b.md"]}
+    model.replies = [answers(finding(line=9, code="check(user)"), finding(line=11, code="x = 1"),
+                             finding(line=12, code="old()"))]
+    result = ai.review(given, model.env)
+    assert [(f.line, f.removed) for f in result.findings] == [(10, True), (10, False)]   # x = 1 is there still
+    assert "1 dropped" in result.detail and result.not_read == ["b.md"]
+
+
+def test_nothing_to_review_is_not_nothing_found(model):
+    result = ai.review({"files": {}, "left_out": [], "not_read": ["main.c"]}, model.env)
+    assert result.status == "nothing" and result.not_read == ["main.c"] and not model.requests
+
+
+@pytest.mark.parametrize("url", ["http://api.test", "ftp://api.test", "api.test", "https://", "http://127.0.0.1.test",
+                                 "http://127.0.0.1@api.test", "https://[x"])
+def test_the_key_leaves_only_encrypted(monkeypatch, url):
+    monkeypatch.setattr(ai, "ask", lambda content, env: pytest.fail("it was sent"))
+    env = {"REPOSITORY": "o/r", "REVIEW_MODEL_API_KEY": "k", "REVIEW_MODEL": "m", "REVIEW_MODEL_BASE_URL": url}
+    result = ai.review(GIVEN, env)
+    assert result.status == "off" and "https://" in result.detail
+    assert ai.safe_address("https://api.test/v1")
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_the_key_does_not_follow_a_redirect(model, status):
+    other = FakeOpenAI()
+    try:
+        model.replies = [("redirect", status, other.base_url)]
+        result = ai.review(GIVEN, model.env)
+        assert result.status == "failed" and f"HTTP {status}" in result.detail
+        assert len(model.requests) == 1 and not other.requests and not other.others
+    finally:
+        other.close()
+
+
+def test_an_endless_answer_is_not_read_to_the_end(model, monkeypatch):
+    monkeypatch.setattr(ai, "MAX_ANSWER_BYTES", 1000)
+    model.replies = [answers(finding(problem="x" * 2000))]
+    result = ai.review(GIVEN, model.env)
+    assert result.status == "failed" and "too large" in result.detail and len(model.requests) == 1
+
+
+def test_only_the_first_items_of_an_answer_are_looked_at():
+    items = [finding(code="invented")] * ai.MAX_ITEMS + [finding()] * 5
+    assert ai.read_answer(json.dumps({"findings": items}), GIVEN["files"]) == ([], ai.MAX_ITEMS + 5)
 
 
 def answers(*items) -> tuple:
@@ -262,7 +404,8 @@ def test_one_answer_can_hold_ten_findings_at_most(model):
 def large(count: int) -> dict:
     """Files that each fill more than half a group, so that every one is asked about on its own."""
     padding = "\n".join(["    1   " + "x" * 90] * (ai.GROUP_CHARS // 160))
-    return {"files": {f"f{n}.py": f"{padding}\n   12 + return {n}" for n in range(count)}, "left_out": []}
+    files = {f"f{n}.py": f"{padding}\n   12 + return {n}" for n in range(count)}
+    return {"files": files, "left_out": [], "not_read": []}
 
 
 def answer_by_file(monkeypatch, reply):
@@ -293,7 +436,7 @@ def test_files_that_were_too_much_together_are_asked_about_one_by_one(model, mon
         if len(names) > 1:
             raise ai.TooMuch("the model stopped before its answer was complete (length)")
     asked = answer_by_file(monkeypatch, reply)
-    given = {"files": {f"f{n}.py": f"   12 + return {n}" for n in range(3)}, "left_out": []}
+    given = {"files": {f"f{n}.py": f"   12 + return {n}" for n in range(3)}, "left_out": [], "not_read": []}
     result = ai.review(given, model.env)
     assert result.status == "ran" and len(result.findings) == 3
     assert [len(names) for names, _ in asked] == [3, 1, 1, 1]
@@ -311,10 +454,10 @@ def test_a_part_that_fails_keeps_the_rest_and_is_named(model, monkeypatch):
 
 
 def test_a_file_name_cannot_write_commands_into_the_job_log(monkeypatch, tmp_path, capsys):
-    given = {"files": {}, "left_out": ["a\n::error::b.py"]}
+    given = {"files": {}, "left_out": ["a\n::error::b.py"], "not_read": []}
     (tmp_path / "in.json").write_text(json.dumps(given), encoding="utf-8")
     for name in ("REVIEW_MODEL_API_KEY", "REVIEW_MODEL_BASE_URL", "REVIEW_MODEL"):
-        monkeypatch.setenv(name, "x")
+        monkeypatch.setenv(name, "https://api.test")
     monkeypatch.setattr("sys.argv", ["ai", "--input", str(tmp_path / "in.json"), "--out", str(tmp_path / "ai.json")])
     ai.main()
     printed = capsys.readouterr().out
@@ -354,6 +497,42 @@ def test_comments_go_on_the_line_and_are_not_repeated(github, change):
     post.publish(github.client, ran(Finding("bug", "low", "a.py", 5, "Hm")), moved, "b" * 40)
     assert len(github.reviews) == 1 and len(github.issue) == 1
     assert ai_seen_mark("b" * 40) in github.issue[0]["body"] and "1 found, 0 new" in github.issue[0]["body"]
+
+
+def test_a_removed_line_gets_its_comment_on_the_old_side(github, repo):
+    base = repo.commit(a__py="x = 1\ncheck()\ny = 2\n")
+    head = repo.commit(a__py="x = 1\ny = 2\ncheck()\n")
+    found = ran(Finding("security", "high", "a.py", 2, "Gone", "", removed=True),
+                Finding("bug", "low", "a.py", 3, "New"),
+                Finding("bug", "low", "a.py", 1, "Neither", "", removed=True))
+    for _ in range(2):   # and the second run repeats neither
+        post.publish(github.client, found, diff.changed(base, head), head)
+        assert [(c["line"], c["side"]) for c in github.inline] == [(2, "LEFT"), (3, "RIGHT")]
+
+
+def test_the_summary_names_what_was_not_read(github, change):
+    files, head = change
+    names = ["main.c", "@lykan89 [x](https://evil.test).md", *(f"n{n}.md" for n in range(30))]
+    post.publish(github.client, Review("nothing", not_read=names), files, head)
+    body = github.issue[0]["body"]
+    assert "no new code to review" in body and "nothing found" not in body and github.client.ai_seen() == head
+    assert "**Not read**, so look at these yourself: main.c, " in body and "and 12 more" in body
+    assert "@lykan" not in body and "://" not in body
+
+
+def test_text_holds_nothing_invisible():
+    hidden = "\u202e\u2066\u200e\u200b\ufeff\u00ad\U000e0041\x07\ud800\ue000"
+    assert post.plain(f"a{hidden}b\npr\u00fcfung \u691c") == "ab pr\u00fcfung \u691c"
+
+
+def test_other_peoples_comments_cannot_keep_it_reading(github, change, monkeypatch):
+    monkeypatch.setattr("vanguard.github.MAX_PAGES", 2)
+    files, head = change
+    post.publish(github.client, ran(), files, head)
+    github.issue += [{"id": n, "user": {"login": "stranger"}, "body": ""} for n in range(2, 1000)]
+    asked, call = [], github.client.call
+    monkeypatch.setattr(github.client, "call", lambda *a: asked.append(a) or call(*a))
+    assert github.client.ai_seen() == head and len(asked) == 2
 
 
 def test_the_same_problem_twice_gets_two_comments(github, repo):
@@ -467,7 +646,7 @@ def test_without_the_bots_name_nothing_starts(github, monkeypatch):
 
 
 def test_each_project_can_add_its_own_guide(model):
-    given = {"files": {"a.py": "    1 + x = 1"}, "left_out": []}
+    given = {"files": {"a.py": "    1 + x = 1"}, "left_out": [], "not_read": []}
     asked = {}
     for name in ("o/zero-trust-agentic", "o/r"):
         model.replies = [answers()]
