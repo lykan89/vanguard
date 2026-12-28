@@ -1,0 +1,3 @@
+# Used on the code under review and on this repository: the default rules, nothing else.
+[extend]
+useDefault = true

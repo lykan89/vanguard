@@ -1,0 +1,152 @@
+# Reviews one pull request of one of this account's public repositories and comments on it (README). The relay starts it
+# on every push to a pull request, and a person can start it by hand.
+#   prepare  collects the changed code, without lines that look like a secret; holds no key
+#   ai       a model reviews the change; holds the model's key, no tools, can't write to GitHub
+#   post     checks every finding against the change and writes the comments; holds the App's key, never the model's
+# Every job runs Vanguard's own code from main. The change is only read, as text.
+name: review
+run-name: ${{ inputs.repository }} pull request ${{ inputs.pull }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: owner/name
+        required: true
+      pull:
+        description: number of the pull request
+        required: true
+
+permissions: {}
+
+concurrency:   # a new push replaces the review of the one before
+  group: review-${{ inputs.repository }}-${{ inputs.pull }}
+  cancel-in-progress: true
+
+env:
+  REPOSITORY: ${{ inputs.repository }}
+  PULL: ${{ inputs.pull }}
+  APP_SLUG: ${{ vars.APP_SLUG }}
+
+jobs:
+  prepare:
+    name: Prepare the code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.start.outputs.name }}
+      skip: ${{ steps.start.outputs.skip }}
+      base: ${{ steps.start.outputs.base }}
+      head: ${{ steps.start.outputs.head }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - name: May it be reviewed?
+        id: start
+        env:
+          GITHUB_TOKEN: ${{ github.token }}   # of this repository; enough to read a public one
+        run: python3 -m vanguard.start
+      - name: Install gitleaks
+        if: ${{ steps.start.outputs.skip == 'false' }}
+        run: bash .github/install-gitleaks.sh
+      - name: Fetch the change
+        if: ${{ steps.start.outputs.skip == 'false' }}
+        env:
+          GIT_DIR: ${{ runner.temp }}/change
+          BASE: ${{ steps.start.outputs.base }}
+          HEAD: ${{ steps.start.outputs.head }}
+        run: bash .github/fetch-change.sh
+      - name: Collect the changed code
+        if: ${{ steps.start.outputs.skip == 'false' }}
+        env:
+          GIT_DIR: ${{ runner.temp }}/change
+          BASE: ${{ steps.start.outputs.base }}
+          HEAD: ${{ steps.start.outputs.head }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m vanguard.prepare --base "$BASE" --head "$HEAD" --out "$RUNNER_TEMP/code.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
+        if: ${{ steps.start.outputs.skip == 'false' }}
+        with:
+          name: code
+          path: ${{ runner.temp }}/code.json
+          retention-days: 3
+
+  ai:
+    name: AI review
+    needs: prepare
+    if: ${{ needs.prepare.outputs.skip == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment:
+      name: model
+      deployment: false   # it only guards the key; without this every review shows as a deployment
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
+        with:
+          name: code
+          path: ${{ runner.temp }}
+      - name: Ask the model
+        env:
+          REVIEW_MODEL_API_KEY: ${{ secrets.REVIEW_MODEL_API_KEY }}
+          REVIEW_MODEL_BASE_URL: ${{ vars.REVIEW_MODEL_BASE_URL }}
+          REVIEW_MODEL: ${{ vars.REVIEW_MODEL }}
+          REVIEW_MODEL_EXTRA_BODY: ${{ vars.REVIEW_MODEL_EXTRA_BODY }}
+        run: python3 -m vanguard.ai --input "$RUNNER_TEMP/code.json" --out "$RUNNER_TEMP/review.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
+        with:
+          name: review
+          path: ${{ runner.temp }}/review.json
+          retention-days: 3
+
+  post:
+    name: Write the comments
+    needs: [prepare, ai]
+    # Also when a job before it broke: then it says so. Not without a checked name: the token would be for every repository.
+    if: ${{ !cancelled() && needs.prepare.outputs.name != '' && needs.prepare.outputs.skip != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: github-app
+      deployment: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
+        if: ${{ needs.ai.result == 'success' }}   # else there is no review, and the summary says that it did not run
+        with:
+          name: review
+          path: ${{ runner.temp }}
+      - name: Fetch the change
+        if: ${{ needs.ai.result == 'success' }}
+        env:
+          GIT_DIR: ${{ runner.temp }}/change
+          BASE: ${{ needs.prepare.outputs.base }}
+          HEAD: ${{ needs.prepare.outputs.head }}
+        run: bash .github/fetch-change.sh
+      - name: Get a token that may comment on this one repository
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e   # v3.5.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.prepare.outputs.name }}
+          permission-pull-requests: write
+      - name: Comment
+        env:
+          GIT_DIR: ${{ runner.temp }}/change
+          BASE: ${{ needs.prepare.outputs.base }}
+          HEAD: ${{ needs.prepare.outputs.head }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 -m vanguard.post --base "$BASE" --head "$HEAD" --review "$RUNNER_TEMP/review.json"

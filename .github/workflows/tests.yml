@@ -1,0 +1,29 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          fetch-depth: 0   # gitleaks looks at every commit
+          persist-credentials: false
+      - run: bash .github/install-gitleaks.sh
+      - run: gitleaks git --redact --no-banner .
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pytest==9.2.0 PyYAML==6.0.4 ruff==0.17.8
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - run: ruff check .
+      - run: shellcheck .github/*.sh
+      - run: python -m pytest -q
+      - run: node --test relay/worker.test.mjs
