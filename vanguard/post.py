@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import unicodedata
 import urllib.error
 from collections import Counter
 from pathlib import Path
@@ -22,8 +23,9 @@ MAX_LISTED = 20   # in the summary; GitHub refuses a comment over 65,536 charact
 
 
 def plain(text: str, limit: int = 600) -> str:
-    """Text that shows as it is written: no HTML, links, images, mentions or issue references."""
-    text = " ".join(text.split())
+    """Text that shows as it is written: no HTML, links, images, mentions or issue references, and no characters that
+    are invisible or turn the reading direction around."""
+    text = "".join(c for c in " ".join(text.split()) if unicodedata.category(c) not in ("Cc", "Cf", "Co", "Cs"))
     if len(text) > limit:
         text = text[:limit].rstrip() + "..."
     text = re.sub(r"([\\`*_{}\[\]()<>#!|~&])", r"\\\1", text)
@@ -39,19 +41,25 @@ def comment(finding: Finding, fingerprint: str) -> str:
 
 def summary(review: Review, unplaced: list[Finding], new: int, head: str, seen: str) -> str:
     found = f"{len(review.findings)} found, {new} new" if review.findings else "nothing found"
-    result = {"ran": found, "partly": f"**not complete**, {found}"}.get(review.status, "**did not run**")
+    result = {"ran": found, "nothing": "no new code to review",
+              "partly": f"**not complete**, {found}"}.get(review.status, "**did not run**")
     parts = [SUMMARY, "## Vanguard, AI review", f"Commit {head[:7]}: {result}"]
     if review.detail:
         parts.append(f"Note: {plain(review.detail)}")
+    if review.not_read:
+        named = [plain(name, 200) for name in review.not_read[:MAX_LISTED]]
+        if len(review.not_read) > MAX_LISTED:
+            named.append(f"and {len(review.not_read) - MAX_LISTED} more")
+        parts.append(f"**Not read**, so look at these yourself: {', '.join(named)}")
     if unplaced:
-        listed = [f"- **{f.severity}** {plain(f.path, 200)} line {f.line}: "
+        listed = [f"- **{f.severity}** {plain(f.path, 200)} {'removed ' * f.removed}line {f.line}: "
                   f"{plain(f.problem, 300)} {plain(f.suggestion, 300)}".rstrip()
                   for f in unplaced[:MAX_LISTED]]
         if len(unplaced) > MAX_LISTED:
             listed.append(f"- and {len(unplaced) - MAX_LISTED} more")
         parts.append("Without a comment on a line:\n\n" + "\n".join(listed))
-    parts.append("Covers the code that is new since the last review. The AI can be wrong. Nothing here changes code or "
-                 "blocks the merge.")
+    parts.append("Covers the lines added or removed since the last review. The AI can be wrong. Nothing here changes "
+                 "code or blocks the merge.")
     if seen:
         parts.append(ai_seen_mark(seen))
     return "\n\n".join(parts)
@@ -62,10 +70,11 @@ def publish(github: GitHub, review: Review, files: dict[str, diff.FileDiff], hea
     done, seen = github.commented(), Counter()
     comments, placed, unplaced = [], [], []
     for finding in sorted(review.findings, key=lambda f: (SEVERITIES.index(f.severity), f.path, f.line)):
-        text = files[finding.path].added.get(finding.line) if finding.path in files else None
+        file = files.get(finding.path, diff.FileDiff(finding.path))
+        text = (file.removed if finding.removed else file.added).get(finding.line)
         if text is None:
-            continue  # it points at no new line: a mistake
-        place = (finding.path, finding.line)
+            continue  # it points at no changed line: a mistake
+        place = (finding.path, finding.line, finding.removed)
         fingerprint = finding.fingerprint(text, seen[place])
         seen[place] += 1
         if done.get(fingerprint, set()) & {finding.line, None}:   # another line with the same text gets its own
@@ -74,8 +83,8 @@ def publish(github: GitHub, review: Review, files: dict[str, diff.FileDiff], hea
             unplaced.append(finding)
             continue
         placed.append(finding)
-        comments.append({"path": finding.path, "line": finding.line, "side": "RIGHT",
-                         "body": comment(finding, fingerprint)})
+        comments.append({"path": finding.path, "line": finding.line,
+                         "side": "LEFT" if finding.removed else "RIGHT", "body": comment(finding, fingerprint)})
     if comments:
         try:
             github.review(head, f"{len(comments)} new, see the comments on the lines.", comments)
@@ -84,7 +93,7 @@ def publish(github: GitHub, review: Review, files: dict[str, diff.FileDiff], hea
                 raise
             unplaced, comments = placed + unplaced, []  # GitHub refused a position: say it in the summary instead
     # A file that was not reviewed must come back on the next push, so only a complete review counts as seen.
-    covered = head if review.status == "ran" else github.ai_seen()
+    covered = head if review.status in ("ran", "nothing") else github.ai_seen()
     body = summary(review, unplaced, len(comments), head, covered)
     github.write_summary(body)
     return body

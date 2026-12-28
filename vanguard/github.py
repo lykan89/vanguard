@@ -9,6 +9,7 @@ import urllib.request
 SUMMARY = "<!-- vanguard:summary -->"
 _AI_SEEN = re.compile(r"<!-- vanguard:ai-seen=([0-9a-f]{40}) -->")
 _FINDING = re.compile(r"<!-- vanguard:finding=([0-9a-f]{16}) -->")
+MAX_PAGES = 30   # of 100 comments each; anybody can comment on a public repository
 _SLUG = re.compile(r"[a-z0-9-]+")
 
 
@@ -45,10 +46,13 @@ class GitHub:
         return self.call("GET", f"/pulls/{self.number}")
 
     def _own_comments(self, path: str) -> list[dict]:
-        found, page = [], 1
-        while batch := self.call("GET", f"{path}?per_page=100&page={page}"):
+        """The oldest come first, and the summary is among them. Past the limit a finding could be repeated."""
+        found = []
+        for page in range(1, MAX_PAGES + 1):
+            batch = self.call("GET", f"{path}?per_page=100&page={page}")
             found += [c for c in batch if (c.get("user") or {}).get("login") == self.bot]
-            page += 1
+            if len(batch) < 100:
+                break
         return found
 
     def summary(self) -> dict | None:
